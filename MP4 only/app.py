@@ -13,7 +13,6 @@ REALTIME_MODE     = False
 YOLO_DEVICE       = "cpu"
 MAX_FRAME_WIDTH   = 1280
 BASE_DIR          = os.path.dirname(os.path.abspath(__file__))
-SHOW_DEBUG        = True
 CONFIDENCE        = 0.3
 PLATE_CONF        = 0.4
 FRAME_SKIP        = 2
@@ -30,6 +29,11 @@ COLOR_CONF        = (255, 100, 0)
 DB_PATH           = "students.db"
 PORT              = 5000
 PLATE_MODEL_PATH  = "best.pt"
+
+# --- ข้ามการประมวลผลป้ายที่ตรงกับฐานข้อมูลแล้ว ---
+SKIP_MATCHED      = True   # True = ป้ายที่เจอในฐานข้อมูลแล้ว จะไม่ OCR ซ้ำ
+TRACK_IOU         = 0.2    # ความซ้อนทับของกรอบ (ยิ่งต่ำ ยิ่งถือว่าเป็นป้ายเดิมง่าย)
+TRACK_TIMEOUT     = 3.0    # วินาที ถ้าไม่เจอป้ายนี้นานเกินนี้ ถือว่าออกจากภาพแล้ว
 
 
 def get_db():
@@ -341,9 +345,6 @@ def read_plate_zones(reader, roi):
     top_bin    = preprocess_roi(top_roi)
     bottom_bin = preprocess_roi(bottom_roi)
 
-    if SHOW_DEBUG:
-        show_ocr_input_debug(top_bin, bottom_bin)
-
     top_results = sort_by_x(reader.readtext(
         top_bin, detail=1, paragraph=False,
         allowlist=PLATE_NUMBER_ALLOWLIST
@@ -367,30 +368,32 @@ def read_plate_zones(reader, roi):
     return plate_text, avg_conf
 
 
-def show_plate_roi_debug(roi):
-    if roi is None or roi.shape[0] == 0 or roi.shape[1] == 0:
-        return
-    target_w = 320
-    scale = target_w / roi.shape[1]
-    disp = cv2.resize(roi, (target_w, max(1, int(roi.shape[0]*scale))),
-                       interpolation=cv2.INTER_NEAREST)
-    cv2.imshow("Debug: Plate ROI (best.pt)", disp)
+def box_iou(a, b):
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0, x2 - x1) * max(0, y2 - y1)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
 
-def show_ocr_input_debug(top_bin, bottom_bin):
-    def prep(img, w=320):
-        if img is None or img.shape[0] == 0 or img.shape[1] == 0:
-            return np.zeros((60, w), dtype=np.uint8)
-        scale = w / img.shape[1]
-        return cv2.resize(img, (w, max(1, int(img.shape[0]*scale))),
-                           interpolation=cv2.INTER_NEAREST)
-    top_disp    = prep(top_bin)
-    bottom_disp = prep(bottom_bin)
-    combined = cv2.vconcat([
-        top_disp,
-        np.full((4, top_disp.shape[1]), 128, dtype=np.uint8),
-        bottom_disp
-    ])
-    cv2.imshow("Debug: OCR Input (Top=เลขทะเบียน / Bottom=จังหวัด)", combined)
+def find_track(region, tracks, used):
+    """หาป้ายที่เคยตรงฐานข้อมูลแล้ว ซึ่งกรอบใกล้เคียงกับ region นี้ (ป้ายเดิมที่ขยับมา)"""
+    x, y, w, h = region
+    cx, cy = x + w / 2, y + h / 2
+    best, best_score = None, 0.0
+    for t in tracks:
+        if id(t) in used:
+            continue
+        tx, ty, tw, th = t["box"]
+        iou = box_iou(region, t["box"])
+        dist = ((cx - (tx + tw / 2)) ** 2 + (cy - (ty + th / 2)) ** 2) ** 0.5
+        near = dist <= 0.75 * max(w, h, tw, th)
+        if iou >= TRACK_IOU or near:
+            score = iou + (1.0 - min(dist / (max(w, h, tw, th) + 1e-9), 1.0))
+            if score > best_score:
+                best, best_score = t, score
+    return best
 
 
 class AppState:
@@ -419,6 +422,7 @@ def camera_thread(reader):
     print(f"[OK] เปิดวิดีโอ {video_path}  ({video_fps:.1f} fps, {total_frames} เฟรม)")
     play_start = time.time(); frame_idx = 0
     frame_count = 0; last_results = []; fps_time = time.time(); fps = 0.0
+    matched_tracks = []   # ป้ายที่ตรงฐานข้อมูลแล้ว (ไม่ต้อง OCR ซ้ำ)
 
     while True:
         if REALTIME_MODE:
@@ -432,12 +436,12 @@ def camera_thread(reader):
 
             if ON_VIDEO_END == "loop":
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                play_start = time.time(); frame_idx = 0; last_results = []
+                play_start = time.time(); frame_idx = 0; last_results = []; matched_tracks = []
                 with state.lock:
                     state.last_match = None; state.last_plate = ""
                 continue
             elif ON_VIDEO_END == "exit":
-                print("[*] วิดีโอจบแล้ว ปิดโปรแกรม"); cap.release(); cv2.destroyAllWindows(); os._exit(0)
+                print("[*] วิดีโอจบแล้ว ปิดโปรแกรม"); cap.release(); os._exit(0)
             else:
                 time.sleep(0.2); continue
         frame_idx += 1
@@ -448,27 +452,51 @@ def camera_thread(reader):
         display = frame.copy()
 
         if frame_count % FRAME_SKIP == 0:
+            now_t = time.time()
+            matched_tracks[:] = [t for t in matched_tracks
+                                 if now_t - t["last_seen"] <= TRACK_TIMEOUT]
+            used_tracks = set()
             regions     = find_plate_regions(frame)
             new_results = []
             for (x, y, w, h) in regions:
                 pad = 8
                 x1,y1 = max(0,x-pad), max(0,y-pad)
                 x2,y2 = min(frame.shape[1],x+w+pad), min(frame.shape[0],y+h+pad)
+
+                # ป้ายที่เจอในฐานข้อมูลแล้ว -> ข้าม OCR ใช้ผลเดิม
+                track = find_track((x, y, w, h), matched_tracks, used_tracks) \
+                        if SKIP_MATCHED else None
+                if track is not None:
+                    used_tracks.add(id(track))
+                    track["box"]       = (x, y, w, h)
+                    track["last_seen"] = now_t
+                    new_results.append((x1, y1, x2-x1, y2-y1,
+                                        track["text"], track["conf"], True))
+                    with state.lock:
+                        state.last_plate = track["text"]
+                        state.last_match = track["info"]
+                        state.match_time = now_t
+                    continue
+
                 roi    = frame[y1:y2, x1:x2]
-                if SHOW_DEBUG:
-                    show_plate_roi_debug(roi)
                 plate_text, avg_conf = read_plate_zones(reader, roi)
                 if plate_text:
                     info  = lookup_plate(plate_text)
                     found = info is not None
                     new_results.append((x1,y1,x2-x1,y2-y1,plate_text,avg_conf,found))
+                    if found and SKIP_MATCHED:
+                        matched_tracks.append({
+                            "box": (x, y, w, h), "text": plate_text,
+                            "conf": avg_conf, "info": info,
+                            "last_seen": now_t,
+                        })
                     with state.lock:
                         state.last_plate = plate_text
                         if found:
                             state.last_match = info
                             state.match_time = time.time()
-                            already = any(h["plate"]==info["plate"]
-                                          for h in state.history)
+                            already = any(h_["plate"]==info["plate"]
+                                          for h_ in state.history)
                             if not already:
                                 state.history.insert(0, {
                                     **info, "time": time.strftime("%H:%M:%S")
@@ -495,11 +523,6 @@ def camera_thread(reader):
         display = draw_thai_text(display, "Thai Plate Reader | Web UI",
                                  (10, display.shape[0]-24),
                                  _thai_font_small, (150,150,150),(0,0,0))
-        if SHOW_DEBUG and frame_count%FRAME_SKIP==0:
-            gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            edges = cv2.Canny(cv2.GaussianBlur(gray,(5,5),0), 50, 150)
-            cv2.imshow("Debug: Edges", cv2.resize(edges,(640,360)))
-        cv2.waitKey(1)
         _, buf = cv2.imencode(".jpg", display, [cv2.IMWRITE_JPEG_QUALITY,80])
         with state.lock:
             state.frame_jpg = buf.tobytes()
@@ -508,7 +531,7 @@ def camera_thread(reader):
             ahead = (frame_idx / video_fps) - (time.time() - play_start)
             if ahead > 0: time.sleep(ahead)
 
-    cap.release(); cv2.destroyAllWindows()
+    cap.release()
 
 
 app = Flask(__name__)
